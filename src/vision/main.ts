@@ -7,7 +7,9 @@ import {
   type VisionActionResult,
   type VisionCommand,
   type VisionDebugUpdate,
+  type VisionDetectionFacts,
   type VisionGameState,
+  type VisionMatchState,
   type VisionRegionName,
   type VisionRegionResult,
   type VisionStatus,
@@ -55,6 +57,9 @@ const AUGMENT_HEADER_GONE_MIN_DISTANCE = 20
 // resend so the background recovers after reloads
 const GAME_STATE_HEARTBEAT_MS = 2000
 const MAX_TEMPLATES_PER_DIGIT = 6
+// Detection facts for the background's status; sent on change and at least this often
+const DETECTION_REPORT_INTERVAL_MS = 1000
+const DETECTION_HEARTBEAT_MS = 2000
 
 function requirePlatform(): Platform {
   if (!detectedPlatform) throw new Error('Vision window requires the Electron runtime')
@@ -87,6 +92,9 @@ const capture = new FrameCapture(platform, status, {
     analyzeTimer = null
     status.analyzedFps = 0
     resetReadings()
+    // The game process closed or switched windows: whatever comes next (with a League-client launch,
+    // the next match in a new process at the same resolution) has to confirm the HUD again
+    aligner.markUnverified()
   },
 })
 
@@ -107,6 +115,9 @@ let visionState: VisionGameState = createEmptyVisionState()
 let lastLayoutKey = ''
 let lastSentVisionStateKey = ''
 let lastVisionStateSentAt = 0
+let matchState: VisionMatchState = 'unknown'
+let lastDetectionKey = ''
+let lastDetectionSentAt = 0
 
 function createRegionStates(): Record<VisionRegionName, StableRegionState> {
   return Object.fromEntries(VISION_REGION_NAMES.map(name => [name, createRegionState()])) as Record<VisionRegionName, StableRegionState>
@@ -138,6 +149,22 @@ function sendVisionStateIfChanged(now: number): void {
   lastSentVisionStateKey = key
   lastVisionStateSentAt = now
   platform.sendMessage(BACKGROUND_WINDOW_ID, 'VISION_GAME_STATE', visionState)
+}
+
+// Runs on its own timer: the frame loop stops while nothing is captured, which is itself worth reporting
+function reportDetectionFacts(): void {
+  const facts: VisionDetectionFacts = {
+    capturing: status.capturing,
+    hudVerified: status.capturing && aligner.isHudVerified(),
+    shopVisible: visionState.shopVisible,
+    goldRead: visionState.gold !== null,
+  }
+  const now = performance.now()
+  const key = JSON.stringify(facts)
+  if (key === lastDetectionKey && now - lastDetectionSentAt < DETECTION_HEARTBEAT_MS) return
+  lastDetectionKey = key
+  lastDetectionSentAt = now
+  platform.sendMessage(BACKGROUND_WINDOW_ID, 'VISION_DETECTION', facts)
 }
 
 function drawLatestFrame(): boolean {
@@ -250,13 +277,16 @@ function updateAnalyzedFps(now: number): void {
 function analyzeLatestFrame(): void {
   if (!drawLatestFrame()) return
 
-  visionState = readGameState(analyzeRegions())
-
   const now = performance.now()
   updateAnalyzedFps(now)
-  sendVisionStateIfChanged(now)
-  aligner.sendToBackground()
-  aligner.maybeRealign(frameContext, visionState.shopVisible, now)
+
+  // Standalone TFT client: menu graphics must not trigger HUD alignment or match detections
+  if (matchState !== 'menu') {
+    visionState = readGameState(analyzeRegions())
+    sendVisionStateIfChanged(now)
+    aligner.sendToBackground()
+    aligner.maybeRealign(frameContext, visionState.shopVisible, now)
+  }
 
   if (isDebugSubscribed && now - lastDebugUpdateAt >= DEBUG_UPDATE_INTERVAL_MS) {
     lastDebugUpdateAt = now
@@ -411,11 +441,28 @@ async function handleCommand(command: VisionCommand): Promise<void> {
       sendActionResult(await resetCalibration())
       return
     case 'VISION_RUN_ALIGNMENT':
+      await capture.ensureCurrentSource()
       sendActionResult(await rerunAlignment())
       return
     case 'VISION_SAVE_EVIDENCE':
       await saveViolationEvidence(command.content.folder)
       return
+    case 'VISION_MATCH_STATE': {
+      const previous = matchState
+      matchState = command.content.matchState
+      if (matchState === 'menu') {
+        resetReadings()
+      } else if (previous === 'menu') {
+        resetReadings()
+        aligner.markUnverified()
+        void capture.ensureCurrentSource()
+      } else if (matchState === 'in_match' && previous !== 'in_match') {
+        // League-client launches never pass the client menu ('unknown' -> 'in_match'); a new match
+        // can still use another HUD layout (Tocker's Trials vs. a normal match)
+        aligner.markUnverified()
+      }
+      return
+    }
   }
 }
 
@@ -424,7 +471,10 @@ platform.onMessage((message) => {
 })
 platform.onGameStateChanged(({ state }) => capture.setGameRunning(state.isRunning))
 
+window.setInterval(reportDetectionFacts, DETECTION_REPORT_INTERVAL_MS)
+
 void calibration.load().then(async () => {
+  platform.sendMessage(BACKGROUND_WINDOW_ID, 'VISION_READY', {})
   capture.setGameRunning((await platform.getRunningGame()).isRunning)
 })
 

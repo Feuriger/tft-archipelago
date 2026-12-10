@@ -1,6 +1,6 @@
 // Messages from the app's windows to the background controller
 import type { DebugGameEvent } from '../types/debug'
-import type { VisionGameState, VisionHudAlignment } from '../types/vision'
+import type { VisionDetectionFacts, VisionGameState, VisionHudAlignment } from '../types/vision'
 import { TFT_END_OF_GAME_MESSAGE_ID, TFT_LOG_EVENTS_MESSAGE_ID, type TftEndOfGameFile, type TftLogBatch } from '../platform/tft-log'
 import { deriveState } from './app-state'
 import { sendChecks } from './archipelago/checks'
@@ -9,11 +9,13 @@ import { sendWindowMessage } from './broadcast'
 import { spendFreeAugmentPickFromBlocker } from './rules/bonus-usage'
 import { overrideViolation } from './rules/violations'
 import { client, platform } from './runtime'
-import { handleEndOfGameFile, handleTftLogBatch } from './session'
+import { handleEndOfGameFile, handleTftLogBatch, syncVisionMatchState } from './session'
 import { handleDebugGameEvent } from './sources/debug'
 import { handleVisionGameState, handleVisionLayoutChanged } from './sources/vision'
+import { handleVisionDetection } from './sources/vision-health'
 import { windows } from './state'
 import {
+  handleBlockerWindowMounted,
   moveBlocker,
   resetBlockerProfile,
   saveBlockerConfig,
@@ -46,6 +48,9 @@ function handleMessage(id: string, content: Record<string, unknown>): void {
     case 'SET_BLOCKER_CALIBRATION_MODE':
       setBlockerCalibrationMode(content['enabled'] === true)
       break
+    case 'BLOCKER_MOUNTED':
+      handleBlockerWindowMounted(content['windowId'] as string)
+      break
     case 'USE_FREE_AUGMENT_PICK':
       spendFreeAugmentPickFromBlocker()
       break
@@ -75,11 +80,17 @@ function handleMessage(id: string, content: Record<string, unknown>): void {
     case TFT_END_OF_GAME_MESSAGE_ID:
       handleEndOfGameFile(content as unknown as TftEndOfGameFile)
       break
+    case 'VISION_READY':
+      syncVisionMatchState()
+      break
     case 'VISION_LAYOUT_CHANGED':
       handleVisionLayoutChanged()
       break
     case 'VISION_HUD_ALIGNMENT':
       setVisionHudAlignment(content as unknown as VisionHudAlignment)
+      break
+    case 'VISION_DETECTION':
+      handleVisionDetection(content as unknown as VisionDetectionFacts)
       break
     case 'VISION_GAME_STATE':
       handleVisionGameState(content as unknown as VisionGameState)

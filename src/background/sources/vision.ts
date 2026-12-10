@@ -15,7 +15,9 @@ import { handleEconomyUpdate, noteShopPurchaseForXpFallback, noteXpReading } fro
 import { logGep } from '../log'
 import { platform } from '../runtime'
 import { augments, economy, session, shop } from '../state'
+import { getAugmentRerollButtonRects } from '../windows/blocker-rects'
 import type { VisionGameState } from '../../types/vision'
+import { hammingDistance } from '../../vision/analysis'
 import type { XpSnapshot } from '../types'
 
 // wait for a possible stage label change before treating a full shop change as a reroll
@@ -37,6 +39,15 @@ const LAYOUT_SETTLE_MS = 1500
 const AUGMENT_INTRO_MS = 1500
 const AUGMENT_SETTLE_MS = 1000
 const AUGMENT_REROLL_SETTLE_MS = 600
+// Set 19 enlarges and lights up the hovered card: the same card moved 6-8 bits, two different
+// augments are 30-36 apart (2560x1440, 2026-12-05)
+const AUGMENT_CARD_SAME_MAX_DISTANCE = 15
+// Hover can move a card even further (19 bits seen), so on Electron a one-card change also needs a
+// recent press on one of the reroll buttons; each press counts at most one reroll
+const AUGMENT_REROLL_PRESS_MAX_AGE_MS = 3000
+// Slack around the reroll button rects (blocker rects follow calibration and HUD alignment), as a
+// share of the button height; Set 19 cards end ~30 px above the buttons at 1440p
+const AUGMENT_REROLL_PRESS_MARGIN = 0.25
 // the pick animation looks like a one-card reroll, so the screen has to stay open this long
 const AUGMENT_REROLL_CONFIRM_MS = 1200
 // grace for missed "Choose One" reads (shop coming back closes it right away)
@@ -70,6 +81,9 @@ let lastXpMax: number | null = null
 let level = 1
 
 let augmentBaseline: string[] | null = null
+// press times already used for a reroll, and a counter that drops press checks from an older screen
+let lastRerollPressAt = 0
+let augmentTrackingGeneration = 0
 let augmentOpenedAt = 0
 let augmentLatestCards: string[] | null = null
 let augmentLastChangeAt = 0
@@ -199,11 +213,11 @@ function keepsPendingPurchaseSlotEmpty(snapshot: string[], pendingSnapshot: stri
   return pendingSnapshot.every((entry, index) => entry === reference[index] || !isSold(entry) || isSold(snapshot[index]))
 }
 
-function isSinglePurchaseCandidate(snapshot: string[]): boolean {
+function isPurchaseCandidate(snapshot: string[]): boolean {
   const reference = lastDeliveredShopSnapshot ?? shop.baseline
   if (!reference) return false
   const changed = snapshot.map((entry, index) => ({ entry, index })).filter(({ entry, index }) => entry !== reference[index])
-  return changed.length === 1 && isSold(changed[0].entry)
+  return changed.length >= 1 && changed.every(({ entry, index }) => isSold(entry) && !isSold(reference[index] ?? ''))
 }
 
 function countNewlySoldSlots(snapshot: string[]): number {
@@ -231,7 +245,10 @@ function handleShopSnapshot(snapshot: string[]): void {
   }
   if (!countChangedShopSlots(snapshot, pendingShopSnapshot ?? lastDeliveredShopSnapshot)) return
 
-  if (isSinglePurchaseCandidate(snapshot)) {
+  if (isPurchaseCandidate(snapshot)) {
+    if (countNewlySoldSlots(snapshot) >= 2) {
+      noteShopPurchaseForXpFallback('nearby multi-slot purchase')
+    }
     pendingPurchase = { snapshot: [...snapshot], createdAt: Date.now() }
     resolvePendingPurchase()
     return
@@ -272,8 +289,13 @@ function handleShopSnapshot(snapshot: string[]): void {
 function handleEconomy(state: VisionGameState): void {
   let xp: XpSnapshot | null = null
   if (state.xp) {
-    // XP counter has no level, a bigger cap means we leveled
-    if (lastXpMax !== null && state.xp.max > lastXpMax) level++
+    // Prefer the monotonic HUD level read; fall back to cap growth when level is unreadable
+    const observedLevel = economy.level ?? state.level
+    if (observedLevel !== null && observedLevel > level) {
+      level = observedLevel
+    } else if (lastXpMax !== null && state.xp.max > lastXpMax) {
+      level++
+    }
     lastXpMax = state.xp.max
     xp = { level, current_xp: state.xp.current, xp_max: state.xp.max }
   }
@@ -306,6 +328,7 @@ function confirmPendingAugmentRerolls(): void {
 }
 
 function resetAugmentTracking(): void {
+  augmentTrackingGeneration++
   augmentSettleTimeoutId = clearTimer(augmentSettleTimeoutId)
   cancelPendingAugmentRerolls('augment tracking reset')
   augmentBaseline = null
@@ -336,19 +359,48 @@ function evaluateAugmentCards(): void {
     return
   }
 
-  const changedCards = cards.filter((card, index) => card !== augmentBaseline?.[index]).length
+  // Only a replaced card moves the baseline, so hover shifts cannot add up to a change
+  const baseline = augmentBaseline
+  const isReplaced = cards.map((card, index) => hammingDistance(card, baseline[index] ?? '') > AUGMENT_CARD_SAME_MAX_DISTANCE)
+  const changedCards = isReplaced.filter(Boolean).length
   if (changedCards === 0) return
-  augmentBaseline = cards
+  augmentBaseline = cards.map((card, index) => (isReplaced[index] ? card : baseline[index] ?? card))
   // UE5 rerolls one card per click, more at once is a transition
   if (changedCards === 1) {
-    // confirmed later, the pick animation looks the same
-    pendingAugmentRerolls++
-    clearTimer(augmentRerollConfirmTimeoutId)
-    augmentRerollConfirmTimeoutId = window.setTimeout(confirmPendingAugmentRerolls, AUGMENT_REROLL_CONFIRM_MS)
-    broadcastState()
+    const generation = augmentTrackingGeneration
+    void wasRerollButtonPressed().then((isPressed) => {
+      if (generation !== augmentTrackingGeneration) return
+      if (!isPressed) {
+        logGep('Vision augments: one card changed without a reroll click; treated as hover')
+        return
+      }
+      // confirmed later, the pick animation looks the same
+      pendingAugmentRerolls++
+      clearTimer(augmentRerollConfirmTimeoutId)
+      augmentRerollConfirmTimeoutId = window.setTimeout(confirmPendingAugmentRerolls, AUGMENT_REROLL_CONFIRM_MS)
+      broadcastState()
+    })
   } else {
     logGep('Vision augments: multiple cards changed; baseline updated without reroll', { changedCards })
   }
+}
+
+// Overwolf has no press info, so a one-card change counts there as before
+async function wasRerollButtonPressed(): Promise<boolean> {
+  if (platform.kind !== 'electron') return true
+  const press = await platform.getLastMousePress()
+  if (!press || press.at <= lastRerollPressAt) return false
+  if (Date.now() - press.at > AUGMENT_REROLL_PRESS_MAX_AGE_MS) return false
+  // the button rects are for the current client size
+  if (press.clientWidth !== session.gameWidth || press.clientHeight !== session.gameHeight) return false
+  const isOnButton = getAugmentRerollButtonRects().some((rect) => {
+    const margin = rect.h * AUGMENT_REROLL_PRESS_MARGIN
+    return press.x >= rect.x - margin && press.x <= rect.x + rect.w + margin
+      && press.y >= rect.y - margin && press.y <= rect.y + rect.h + margin
+  })
+  if (!isOnButton) return false
+  lastRerollPressAt = press.at
+  return true
 }
 
 function cancelAugmentClose(): void {
@@ -470,7 +522,7 @@ function trySettleLayoutResync(state: VisionGameState): boolean {
 }
 
 export function handleVisionGameState(state: VisionGameState): void {
-  if (platform.kind === 'overwolf') return
+  if (platform.kind === 'overwolf' || session.matchState === 'menu') return
   latestGameState = state
 
   // level never drops mid-match, a lower read is a misread or the next game
@@ -510,6 +562,8 @@ export function handleVisionGameState(state: VisionGameState): void {
   } else if (state.shopVisible === false && shop.isVisible) {
     // a full change right before hiding is the shop sliding out (carousel, augments), so it
     // only syncs the baseline
+    pendingPurchase = null
+    pendingPurchaseTimeoutId = clearTimer(pendingPurchaseTimeoutId)
     handleShopVisibleUpdate(false)
     flushPendingShopSnapshot()
   } else if (state.shopVisible === true) {

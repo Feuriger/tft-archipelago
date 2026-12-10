@@ -28,12 +28,16 @@ export interface AnchorMatch {
   score: number
 }
 
+export const HUD_GROUPS: HudGroup[] = ['bottom', 'top', 'augment']
+
 export interface GroupTransform {
   scale: number
   offsetX: number
   offsetY: number
   score: number
-  source: 'anchor' | 'derived' | 'fallback'
+  // anchor: found in this frame, or carried over from earlier in this match where it was trusted
+  // cached: carried over from an earlier match or save, not confirmed yet in this match
+  source: 'anchor' | 'cached' | 'derived' | 'fallback'
 }
 
 export interface HudAlignment {
@@ -270,30 +274,100 @@ function fallbackTransform(group: HudGroup, client: Rect, scale: number, source:
   return { scale, offsetX, offsetY, score: 0, source }
 }
 
-export function buildAlignment(profileKey: string, client: Rect, matches: AnchorMatch[], previous?: HudAlignment | null): HudAlignment {
+// `trusted`: groups already confirmed by an anchor in the current match. Carried-over groups keep
+// source 'anchor' only for those; anything else carried over is 'cached' and must be confirmed again,
+// because the HUD can sit elsewhere in another game mode or window state at the same resolution.
+// buildAlignment snaps a scale within HEIGHT_SCALE_SNAP of the height scale but keeps the match
+// position, which the search found for its own scale. On 1920x1200 windowed, buy_xp matched at 0.873
+// instead of 0.833 and put the bottom HUD 2 px high; the shop reference then missed and the shop
+// counted as hidden. Such matches are placed again at the height scale, within REFINE_RADIUS.
+// The label size can be further off: on 1600x900 buy_xp matched at 0.66-0.68 instead of 0.625 and
+// put the bottom HUD 70 px high. The distance between buy_xp and reroll_label does not depend on
+// how the label text is drawn, so when it agrees with the height scale both are placed again too.
+const REFINE_RADIUS = 4
+const BOTTOM_ANCHOR_NAMES = new Set(['buy_xp', 'reroll_label'])
+
+function isHeightScale(scale: number, heightScale: number): boolean {
+  return Math.abs(scale / heightScale - 1) <= HEIGHT_SCALE_SNAP
+}
+
+// Scale from the vertical distance between the two bottom anchors, or null without both
+function bottomDistanceScale(matches: AnchorMatch[]): number | null {
+  const found = (name: string) => matches.find(match => match.name === name && match.score >= ANCHOR_MIN_SCORE)
+  const buyXp = found('buy_xp')
+  const rerollLabel = found('reroll_label')
+  if (!buyXp || !rerollLabel) return null
+  return (rerollLabel.y - buyXp.y) / (REFERENCE_ANCHOR_RECTS.reroll_label.y - REFERENCE_ANCHOR_RECTS.buy_xp.y)
+}
+
+export function refineMatchesAtHeightScale(frameGray: GrayImage, matches: AnchorMatch[], clientHeight: number): AnchorMatch[] {
+  const heightScale = clientHeight / REFERENCE_HEIGHT
+  const distanceScale = bottomDistanceScale(matches)
+  const bottomAtHeightScale = distanceScale !== null && isHeightScale(distanceScale, heightScale)
+  return matches.map((match) => {
+    if (match.score < ANCHOR_MIN_SCORE || match.scale === heightScale) return match
+    const placedByDistance = bottomAtHeightScale && BOTTOM_ANCHOR_NAMES.has(match.name)
+    if (!placedByDistance && !isHeightScale(match.scale, heightScale)) return match
+    const anchor = REFERENCE_ANCHOR_RECTS[match.name]
+    const width = Math.max(4, Math.round(anchor.w * heightScale))
+    const height = Math.max(4, Math.round(anchor.h * heightScale))
+    const template = prepareTemplate(resample({ values: Float32Array.from(anchor.gray), width: anchor.w, height: anchor.h }, { x: 0, y: 0, w: anchor.w, h: anchor.h }, width, height))
+    if (!template) return match
+
+    let best = { score: -1, x: 0, y: 0 }
+    for (let dy = -REFINE_RADIUS; dy <= REFINE_RADIUS; dy++) {
+      for (let dx = -REFINE_RADIUS; dx <= REFINE_RADIUS; dx++) {
+        const left = Math.round(match.x) + dx
+        const top = Math.round(match.y) + dy
+        if (left < 0 || top < 0 || left + width > frameGray.width || top + height > frameGray.height) continue
+        const score = correlationAt(frameGray, template, left, top)
+        if (score > best.score) best = { score, x: left, y: top }
+      }
+    }
+    return best.score >= ANCHOR_MIN_SCORE ? { ...match, x: best.x, y: best.y, scale: heightScale, score: best.score } : match
+  })
+}
+
+export function buildAlignment(
+  profileKey: string,
+  client: Rect,
+  matches: AnchorMatch[],
+  previous?: HudAlignment | null,
+  trusted: ReadonlySet<HudGroup> = new Set(),
+): HudAlignment {
   const found = (name: string) => matches.find(match => match.name === name && match.score >= ANCHOR_MIN_SCORE) ?? null
   const width = client.w
   // The HUD scales with the client height, not with the captured window frame
   const fallbackScale = client.h / REFERENCE_HEIGHT
-  const snap = (scale: number) => (Math.abs(scale / fallbackScale - 1) <= HEIGHT_SCALE_SNAP ? fallbackScale : scale)
+  const snap = (scale: number) => (isHeightScale(scale, fallbackScale) ? fallbackScale : scale)
+  const carried = (group: HudGroup): GroupTransform | null => {
+    const transform = previous?.groups[group]
+    if (!transform || (transform.source !== 'anchor' && transform.source !== 'cached')) return null
+    return { ...transform, source: trusted.has(group) ? 'anchor' : 'cached' }
+  }
 
   let bottom: GroupTransform
   const buyXp = found('buy_xp')
   if (buyXp) {
     let scale = buyXp.scale
-    const rerollLabel = found('reroll_label')
-    if (rerollLabel) {
-      const distanceScale = (rerollLabel.y - buyXp.y) / (REFERENCE_ANCHOR_RECTS.reroll_label.y - REFERENCE_ANCHOR_RECTS.buy_xp.y)
-      if (Math.abs(distanceScale / scale - 1) <= BOTTOM_SCALE_AGREEMENT) scale = distanceScale
+    const distanceScale = bottomDistanceScale(matches)
+    // A distance at the height scale wins over a label matched at another size (see refineMatchesAtHeightScale)
+    if (distanceScale !== null && (isHeightScale(distanceScale, fallbackScale) || Math.abs(distanceScale / scale - 1) <= BOTTOM_SCALE_AGREEMENT)) {
+      scale = distanceScale
     }
-    bottom = transformFromMatch(buyXp, snap(scale))
+    const bottomScale = snap(scale)
+    // Place the group from an anchor that was matched at this very scale: a label matched at another
+    // size sits a few px off (buy_xp failed to refine on 1600x900 while reroll_label refined)
+    const rerollLabel = found('reroll_label')
+    const placedAnchor = buyXp.scale !== bottomScale && rerollLabel?.scale === bottomScale ? rerollLabel : buyXp
+    bottom = transformFromMatch(placedAnchor, bottomScale)
   } else {
-    bottom = previous?.groups.bottom.source === 'anchor' ? previous.groups.bottom : fallbackTransform('bottom', client, fallbackScale, 'fallback')
+    bottom = carried('bottom') ?? fallbackTransform('bottom', client, fallbackScale, 'fallback')
   }
 
   // The stage icon is too small for a precise scale; it only pins the position
   // Reject secondary matches that contradict an anchored bottom group (e.g. a match on a
-  // transitional frame right after a resolution change)
+  // transitional frame right after a resolution change). A merely cached bottom group vetoes nothing.
   const agreesWithBottom = (match: AnchorMatch | null, scale: number): AnchorMatch | null => {
     if (!match || bottom.source !== 'anchor') return match
     const offsetX = match.x - REFERENCE_ANCHOR_RECTS[match.name].x * scale
@@ -308,22 +382,56 @@ export function buildAlignment(profileKey: string, client: Rect, matches: Anchor
       && Math.abs(transform.offsetX - bottom.offsetX) <= GROUP_OFFSET_TOLERANCE * width)
   )
 
-  const stageIcon = agreesWithBottom(found('stage_icon'), bottom.scale)
+  // `rejected`: a strong fresh match for this group was on screen but contradicts the bottom group. A
+  // carried group is no evidence against it, so it is not carried (and not trusted) unless this match
+  // already confirmed it: the group stays unconfirmed and keeps being searched.
+  const carriedIfAgrees = (group: HudGroup, rejected: boolean): GroupTransform | null => {
+    if (rejected && !trusted.has(group)) return null
+    const transform = carried(group)
+    return transform && transformAgreesWithBottom(transform) ? transform : null
+  }
+
+  const stageIconMatch = found('stage_icon')
+  const stageIcon = agreesWithBottom(stageIconMatch, bottom.scale)
   const top = stageIcon
-    ? transformFromMatch(stageIcon, bottom.source === 'anchor' ? bottom.scale : snap(stageIcon.scale))
-    : previous?.groups.top.source === 'anchor' && transformAgreesWithBottom(previous.groups.top)
-      ? previous.groups.top
-      : fallbackTransform('top', client, bottom.scale, 'fallback')
+    ? transformFromMatch(stageIcon, bottom.source === 'anchor' || bottom.source === 'cached' ? bottom.scale : snap(stageIcon.scale))
+    : carriedIfAgrees('top', stageIconMatch !== null) ?? fallbackTransform('top', client, bottom.scale, 'fallback')
 
   const chooseOneMatch = found('choose_one')
   const chooseOne = agreesWithBottom(chooseOneMatch, chooseOneMatch ? snap(chooseOneMatch.scale) : bottom.scale)
   const augment = chooseOne
     ? transformFromMatch(chooseOne, snap(chooseOne.scale))
-    : previous?.groups.augment.source === 'anchor' && transformAgreesWithBottom(previous.groups.augment)
-      ? previous.groups.augment
-      : fallbackTransform('augment', client, bottom.scale, 'derived')
+    : carriedIfAgrees('augment', chooseOneMatch !== null) ?? fallbackTransform('augment', client, bottom.scale, 'derived')
 
   return { profileKey, groups: { bottom, top, augment }, matches }
+}
+
+// A saved alignment or one from an earlier match: still usable as a starting point, but unconfirmed
+export function markAlignmentCached(alignment: HudAlignment): HudAlignment {
+  const groups = Object.fromEntries(HUD_GROUPS.map((group) => {
+    const transform = alignment.groups[group]
+    return [group, transform.source === 'anchor' ? { ...transform, source: 'cached' } : transform]
+  })) as Record<HudGroup, GroupTransform>
+  return { ...alignment, groups }
+}
+
+// Adds the groups this alignment confirms to `trusted` (the current match) and marks them 'anchor'.
+// Top and augment only count once the bottom group is confirmed: until then a lone secondary match can
+// come from a transitional frame. With a confirmed bottom group, buildAlignment only kept secondary
+// groups that agree with it and that no strong fresh match contradicts, so carried-over ones count as
+// confirmed too.
+export function promoteTrustedGroups(alignment: HudAlignment, trusted: Set<HudGroup>): HudAlignment {
+  const groups = { ...alignment.groups }
+  if (groups.bottom.source === 'anchor') trusted.add('bottom')
+  if (!trusted.has('bottom')) return alignment
+
+  for (const group of HUD_GROUPS) {
+    const transform = groups[group]
+    if (transform.source !== 'anchor' && transform.source !== 'cached') continue
+    trusted.add(group)
+    groups[group] = { ...transform, source: 'anchor' }
+  }
+  return { ...alignment, groups }
 }
 
 export function mapRect(rect: Rect, transform: GroupTransform): Rect {

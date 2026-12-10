@@ -77,12 +77,21 @@ export interface VisionGameState {
   augmentCards: string[]
 }
 
+// Raw facts the vision window reports about itself; the background turns them into a detection status
+export interface VisionDetectionFacts {
+  capturing: boolean
+  // The bottom HUD group (shop, gold, XP, level) was located by an anchor in this match
+  hudVerified: boolean
+  shopVisible: boolean | null
+  goldRead: boolean
+}
+
 export interface VisionGroupTransform {
   scale: number
   offsetX: number
   offsetY: number
   score: number
-  source: 'anchor' | 'derived' | 'fallback'
+  source: 'anchor' | 'cached' | 'derived' | 'fallback'
 }
 
 export interface VisionAlignmentInfo {
@@ -121,6 +130,8 @@ export interface VisionActionResult {
   message: string
 }
 
+export type VisionMatchState = 'unknown' | 'menu' | 'in_match'
+
 export type VisionCommand =
   | { id: 'VISION_DEBUG_SUBSCRIBE'; content: { enabled: boolean } }
   | { id: 'VISION_SAVE_SAMPLES'; content: Record<string, never> }
@@ -131,6 +142,8 @@ export type VisionCommand =
   | { id: 'VISION_RUN_ALIGNMENT'; content: Record<string, never> }
   // Rule violation evidence: saves the current frame and region crops into the folder
   | { id: 'VISION_SAVE_EVIDENCE'; content: { folder: string } }
+  // Standalone TFT client: pause alignment and HUD reads while TFT sits in its menu
+  | { id: 'VISION_MATCH_STATE'; content: { matchState: VisionMatchState } }
 
 export type VisionEvent =
   | { id: 'VISION_DEBUG_UPDATE'; content: VisionDebugUpdate }

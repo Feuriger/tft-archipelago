@@ -21,6 +21,8 @@ export class TftLogWatcher {
   private fileIdentity = ''
   private partialLine = ''
   private hasReadInitialLog = false
+  // Set when a new file starts; sent with the next batch that has events
+  private isNewFile = false
   private endOfGameModifiedAt = 0
   private isPolling = false
 
@@ -67,6 +69,7 @@ export class TftLogWatcher {
       this.fileIdentity = identity
       this.offset = 0
       this.partialLine = ''
+      this.isNewFile = true
     }
     if (stat.size === this.offset) {
       this.hasReadInitialLog = true
@@ -76,9 +79,10 @@ export class TftLogWatcher {
     const length = Math.min(stat.size - this.offset, MAX_READ_BYTES)
     const handle = await fs.open(logPath, 'r')
     let text: string
+    let bytesRead = 0
     try {
       const buffer = Buffer.alloc(length)
-      const { bytesRead } = await handle.read(buffer, 0, length, this.offset)
+      ;({ bytesRead } = await handle.read(buffer, 0, length, this.offset))
       this.offset += bytesRead
       text = buffer.subarray(0, bytesRead).toString('utf8')
     } finally {
@@ -92,8 +96,11 @@ export class TftLogWatcher {
       .filter((event): event is TftLogEvent => event !== null)
 
     const isReplay = !this.hasReadInitialLog
-    this.hasReadInitialLog = true
-    if (events.length > 0) this.callbacks.onLogEvents({ events, isReplay })
+    // Multi-chunk logs (> MAX_READ_BYTES) stay in replay mode until the watcher catches up to EOF
+    if (this.offset >= stat.size || bytesRead === 0) this.hasReadInitialLog = true
+    if (events.length === 0) return
+    this.callbacks.onLogEvents({ events, isReplay, isNewFile: this.isNewFile })
+    this.isNewFile = false
   }
 
   private async readEndOfGame(): Promise<void> {

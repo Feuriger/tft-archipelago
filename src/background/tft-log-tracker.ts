@@ -33,6 +33,12 @@ export class TftLogTracker {
   private completedRounds = 0
   private matchStartedAt: number | null = null
 
+  // New TFT.log file (new process): drop any round count left over from a crashed previous process
+  reset(): void {
+    this.completedRounds = 0
+    this.matchStartedAt = null
+  }
+
   // Current round of the match whose start the log showed after `notBefore`; null otherwise, so an
   // old game's log never leaks into a new session
   getCurrentRound(notBefore: number): number | null {
@@ -46,6 +52,10 @@ export class TftLogTracker {
       if (event.type === 'match_start') {
         this.completedRounds = 0
         this.matchStartedAt = parseTftLogTimestamp(event.at)
+        roundChanged = true
+      } else if (event.type === 'match_end') {
+        // standalone client: back in the menu, no live round until the next match
+        this.matchStartedAt = null
         roundChanged = true
       } else if (event.type === 'phase' && ROUND_END_PHASES.has(event.phase)) {
         this.completedRounds += 1

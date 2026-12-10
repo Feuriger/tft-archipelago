@@ -67,7 +67,7 @@ const FAQ_SECTIONS: FaqSection[] = [
         keywords: 'open running start before game closed offline connect',
         answer: (
           <>
-            <p>Yes. Start the app and connect to Archipelago before you queue. Checks come from the TFT client's own files and the Riot client while the game runs. A match played without the app is not tracked.</p>
+            <p>Yes. Start the app and connect to Archipelago before you queue. Checks come from the TFT client's own files and the screen while the game runs. A match played without the app is not tracked.</p>
             <p>If you lose the Archipelago connection, completed checks are queued and sent when you connect again.</p>
           </>
         ),
@@ -138,8 +138,8 @@ const FAQ_SECTIONS: FaqSection[] = [
         keywords: 'major minor top 4 trait champion board live round end',
         answer: (
           <>
-            <p><strong>Major checks</strong> ask for a trait or a champion on your final board, for example "Reach Top 4 with 7 Blossom active". They are checked at match end and need a Top 4 finish (a victory in Tocker's Trials). Only unlocked majors count; each Progressive Major Check Unlock opens one more.</p>
-            <p><strong>Minor checks</strong>, such as "Field a 2-Star Akali", "Have 5 Traits active" or "Reach level 8", are completed during the match as soon as the condition is met. They do not need a Top 4 finish.</p>
+            <p><strong>Major checks</strong> ask for a trait or a champion on your final board, for example "Reach Top 4 with 7 Ionic Spark active". They are checked at match end and need a Top 4 finish (a victory in Tocker's Trials). Only unlocked majors count; each Progressive Major Check Unlock opens one more.</p>
+            <p><strong>Minor checks</strong>, such as "Field a 2-Star Ezreal", "Have 5 Traits active" or "Reach level 8", are completed during the match as soon as the condition is met. They do not need a Top 4 finish.</p>
           </>
         ),
       },
@@ -163,9 +163,9 @@ const FAQ_SECTIONS: FaqSection[] = [
       {
         id: 'no-unlocks-hard-checks',
         question: 'Why do 3-Star checks for 4- and 5-cost champions never give unlocks?',
-        keywords: '3-star three star 4-cost 5-cost filler excluded hard',
+        keywords: '3-star three star 4-cost 5-cost 7-cost unlock filler excluded hard',
         answer: (
-          <p>They are very hard to get, so the generator never places an unlock you need there. They only hold one-time items, traps or nothing. You never have to chase them to progress.</p>
+          <p>They are very hard to get, so the generator never places an unlock you need there. They only hold one-time items, traps or nothing. You never have to chase them to progress. The same goes for the 2-Star checks of 7-cost champions, which you have to unlock in the match first; they have no 3-Star check.</p>
         ),
       },
       {
@@ -282,15 +282,32 @@ const FAQ_SECTIONS: FaqSection[] = [
         question: 'My match result shows as pending. Is that a problem?',
         keywords: 'pending result waiting match history minutes delay riot client',
         answer: (
-          <p>Usually the result arrives within seconds after the game closes. If the TFT client did not write its final file, the app waits for Riot's match history instead. It lists a game only a few minutes later. Keep the app open; pending results are also saved and finished on the next start.</p>
+          <p>Usually the result arrives within seconds after you leave the match. If the TFT client did not write its final file, the app waits for Riot's match history instead, which needs the League client and lists a game only a few minutes later. Keep the app open; pending results are also saved and finished on the next start.</p>
+        ),
+      },
+      {
+        id: 'detection',
+        question: 'The sidebar says Detection: Searching or Limited.',
+        keywords: 'detection limited searching hud screen reading vision shop xp reroll gold not counted capture',
+        answer: (
+          <>
+            <p>During a match the app reads the shop, gold, XP and rerolls from the TFT window. The <strong>Detection</strong> row shows whether that works:</p>
+            <ul>
+              <li><strong>OK</strong>: everything is read and counted.</li>
+              <li><strong>Searching</strong>: the app is still locating the HUD, for example at the start of a match or while the loading screen, carousel or augment choice hides the shop.</li>
+              <li><strong>Limited</strong> (yellow): the app could not confirm where the HUD is, but it reads your gold. Most of the detection likely works; some shop purchases, XP buys or rerolls may still go uncounted.</li>
+              <li><strong>Limited</strong> (red): the app could not read the HUD for a while. Shop purchases, XP buys and rerolls may not be counted, and gold and level checks may wait until the HUD is found. Board checks after the match still work.</li>
+            </ul>
+            <p>The app keeps looking on its own and switches back to OK once it finds the HUD. You do not need to do anything. Detection works best with the game client set to English and the TFT window visible on screen.</p>
+          </>
         ),
       },
       {
         id: 'riot-client',
-        question: 'The sidebar does not show my Riot client.',
-        keywords: 'riot client league client not found lockfile phase lobby',
+        question: 'The sidebar says the TFT client is not running.',
+        keywords: 'riot client league client tft client not found not running lockfile phase lobby standalone',
         answer: (
-          <p>The app reads the Riot client running on this PC. Start the Riot client and log in. The status updates within a few seconds. Without it, the app cannot tell which mode you are playing, so live checks wait and results may only arrive later from the match history.</p>
+          <p>The app reads the TFT client's own log and result file in <code>%LOCALAPPDATA%/TFT/Saved/Logs</code>, so the status shows up a few seconds after TFT opens. You do not need the League client. If your TFT logs are in another folder, set <code>tftLogDir</code> in <code>Documents/TFTArchipelago/electron-config.json</code>. If the League client happens to run, the app also uses its match history as a fallback.</p>
         ),
       },
     ],

@@ -4,7 +4,7 @@ import calibrationDefaultsData from '../data/vision-calibration-defaults.json'
 import regionsData from '../data/vision-regions.json'
 import type { Platform } from '../platform'
 import type { VisionTextRegion } from '../types/vision'
-import type { HudAlignment } from './alignment'
+import { ANCHOR_MIN_SCORE, type HudAlignment } from './alignment'
 import type { DigitTemplates } from './analysis'
 
 const CALIBRATION_PATH = 'TFTArchipelago/vision-calibration.json'
@@ -27,8 +27,49 @@ export interface VisionCalibration {
 
 export type ReferenceField = 'shopReferenceFingerprint' | 'augmentReferenceFingerprint'
 
+// Bundled references that a game update made wrong. Saving the calibration writes the bundled
+// values into the player's file too, so a saved copy of one of these is dropped on load and the
+// current bundled reference applies again.
+// Set 19 moved the augment screen's "Choose One" header 22 px up (Set 18 reference below).
+export const RETIRED_REFERENCE_FINGERPRINTS: Record<ReferenceField, string[]> = {
+  shopReferenceFingerprint: [],
+  augmentReferenceFingerprint: ['82e34b590c49cacb'],
+}
+
+function dropRetiredReferences(profile: ProfileCalibration): ProfileCalibration {
+  const cleaned = { ...profile }
+  for (const [field, retired] of Object.entries(RETIRED_REFERENCE_FINGERPRINTS) as [ReferenceField, string[]][]) {
+    const saved = cleaned[field]
+    if (saved !== undefined && retired.includes(saved)) delete cleaned[field]
+  }
+  return cleaned
+}
+
 export function getBundledCalibration(): VisionCalibration {
   return structuredClone(calibrationDefaultsData as VisionCalibration)
+}
+
+// Merge bundled and user-saved glyph templates per character so upgrading the app never drops
+// newly bundled glyphs behind an older saved calibration file
+export function mergeDigitTemplates(
+  bundled: DigitTemplates | undefined,
+  saved: DigitTemplates | undefined,
+): DigitTemplates | undefined {
+  if (!bundled && !saved) return undefined
+  const merged: DigitTemplates = {}
+  const keys = new Set([...Object.keys(bundled ?? {}), ...Object.keys(saved ?? {})])
+  for (const key of keys) {
+    const seen = new Set<string>()
+    const unique: DigitTemplates[string] = []
+    for (const glyph of [...(bundled?.[key] ?? []), ...(saved?.[key] ?? [])]) {
+      const signature = glyph.join('')
+      if (seen.has(signature)) continue
+      seen.add(signature)
+      unique.push(glyph)
+    }
+    if (unique.length > 0) merged[key] = unique
+  }
+  return merged
 }
 
 export class CalibrationStore {
@@ -42,7 +83,10 @@ export class CalibrationStore {
   }
 
   getCachedAlignment(profileKey: string): HudAlignment | null {
-    return this.calibration.profiles[profileKey]?.alignment ?? null
+    const alignment = this.calibration.profiles[profileKey]?.alignment ?? null
+    // Drop anchor-less alignments that older versions could save while TFT sat in the client menu
+    if (!alignment || !alignment.matches.some(match => match.score >= ANCHOR_MIN_SCORE)) return null
+    return alignment
   }
 
   // Glyph grids are size-normalized, so the reference profile's templates work at other resolutions
@@ -72,8 +116,15 @@ export class CalibrationStore {
     try {
       const parsed = JSON.parse(content) as VisionCalibration
       if (parsed.version !== 1 || typeof parsed.profiles !== 'object') return
-      for (const [profileKey, profile] of Object.entries(parsed.profiles)) {
-        this.calibration.profiles[profileKey] = { ...this.calibration.profiles[profileKey], ...profile }
+      for (const [profileKey, savedProfile] of Object.entries(parsed.profiles)) {
+        const profile = dropRetiredReferences(savedProfile)
+        const bundled = this.calibration.profiles[profileKey]
+        this.calibration.profiles[profileKey] = {
+          ...bundled,
+          ...profile,
+          goldDigits: mergeDigitTemplates(bundled?.goldDigits, profile.goldDigits),
+          xpGlyphs: mergeDigitTemplates(bundled?.xpGlyphs, profile.xpGlyphs),
+        }
       }
     } catch (error) {
       console.warn('Failed to parse vision calibration:', error)
